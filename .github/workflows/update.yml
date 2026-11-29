@@ -1,11 +1,11 @@
 name: update-signal-page
-# 처음 며칠은 '수동 실행(Run workflow)'만 쓰세요. 정상으로 돌면 아래 schedule 세 줄의 맨 앞 # 를 지워 자동 실행을 켭니다.
+# 자동 실행 켜짐 (2026-11-29, BTC 돈치안 추가). 수동 실행(Run workflow)도 계속 가능합니다.
 on:
   workflow_dispatch: {}
   schedule:
     - cron: "35 21 * * 1-5"   # 한국시간 06:35 (화~토) 미국장 마감 뒤
     - cron: "35 22 * * 1-5"   # 한국시간 07:35 (화~토) 서머타임 대비
-    - cron: "5 0 * * 2-6"     # 한국시간 09:05 (화~토) 예비
+    - cron: "15 0 * * *"      # 한국시간 09:15 (매일) BTC 일봉 마감 뒤 + 1번·2번 예비
 permissions:
   contents: write
 concurrency:
