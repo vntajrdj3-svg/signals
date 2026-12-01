@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""1번 피보나치 회귀(TQQQ RSI 5층) + 2번(SPX 200일선 +4%/-3%, 보디가드) 신호 페이지 생성기.  v2 (2026-11-26 규칙)
+"""1번 피보나치 회귀(TQQQ RSI 5층) + 2번(SPX 200일선 +4%/-3%, 보디가드) + 3번(BTC 돈치안) + 4번(코스피 할로윈) 신호 페이지 생성기.  v3.3 (2026-12-01)
 
 표준 라이브러리만으로 계산합니다(잠금화면 PNG만 Playwright 사용, 없으면 건너뜀).
 야후 파이낸스 일봉으로 docs/index.html, docs/status.json, docs/lock.html, docs/lock.png 를 씁니다.
@@ -32,6 +32,14 @@ SYM_SPX, SYM_TQQQ, SYM_NDX = "^GSPC", "TQQQ", "^NDX"
 BTC_LOOKBACKS = [20, 60, 150, 250]
 BTC_TVOL, BTC_VOLLEN, BTC_REBAL = 0.50, 90, 0.20
 KST = dt.timezone(dt.timedelta(hours=9))
+# 4번 코스피 할로윈 (ISA, 069500) — 2026-12-01 예외 시작. 10월 마지막 거래일 종가 매수 → 4월 마지막 거래일 종가 매도
+K4_SYM, K4_NAME = "069500.KS", "069500 KODEX 200"
+K4_WINTER = (11, 12, 1, 2, 3, 4)
+K4_EXCEPTION_ENTRY = "2026-12-02"          # 이번 겨울만 예외 진입일 (운용수칙 0장)
+# KRX 휴장일 중 10월 말·4월 말 판정에 걸릴 수 있는 날만 (해마다 12월에 다음 해 것 추가)
+KRX_HOLIDAYS = {"2026-10-05", "2026-10-09", "2027-05-01", "2027-05-05", "2027-05-13", "2027-10-04", "2027-10-11",
+                "2028-05-01", "2028-05-05", "2028-10-03", "2028-10-09"}
+TARGET_MIX = "1번 30 : 2번 50 : 3번 10 : 4번 10"
 
 
 def fetch_yahoo(symbol, rng):
@@ -326,7 +334,45 @@ def btc_todo_text(b):
     return f'조정일 · 목표 {b["tgt"]*100:.0f}%' + (f' (전날 {b["prev_tgt"]*100:.0f}%)' if b["sig_changed"] else " (변동성 재조정)")
 
 
-def build(spx, tq, nd, btc=None):
+def _last_krx_day(y, m):
+    d = (dt.date(y, m % 12 + 1, 1) if m < 12 else dt.date(y + 1, 1, 1)) - dt.timedelta(days=1)
+    while d.weekday() >= 5 or d.isoformat() in KRX_HOLIDAYS: d -= dt.timedelta(days=1)
+    return d
+
+
+def k4_state(k4=None, today=None):
+    """4번 할로윈 상태: 겨울/여름, 오늘 할 일, 다음 매매일, 069500 종가·이번 겨울 진입가."""
+    today = today or dt.datetime.now(KST).date()
+    buy_d = _last_krx_day(today.year, 10); sell_d = _last_krx_day(today.year, 4)
+    if today >= buy_d: sell_next = _last_krx_day(today.year + 1, 4)
+    else: sell_next = sell_d
+    winter = (today.month in K4_WINTER and not (today.month == 4 and today > sell_d)) or today == buy_d
+    if today == buy_d: todo, act = "오늘 종가 069500 매수 (10월 마지막 거래일)", "buy"
+    elif today == sell_d: todo, act = "오늘 종가 069500 전량 매도 → 449170 (4월 마지막 거래일)", "sell"
+    elif today.isoformat() == K4_EXCEPTION_ENTRY: todo, act = "오늘 종가 069500 매수 (예외 시작)", "buy"
+    else: todo, act = "할 일 없음", None
+    if winter and act is None: nxt, nxt_lbl = sell_next, "매도"
+    elif act == "buy": nxt, nxt_lbl = sell_next, "매도"
+    elif act == "sell": nxt, nxt_lbl = _last_krx_day(today.year, 10), "매수"
+    else:
+        nxt = buy_d if today < buy_d else _last_krx_day(today.year + 1, 10); nxt_lbl = "매수"
+    tomorrow = today + dt.timedelta(days=1)
+    while tomorrow.weekday() >= 5: tomorrow += dt.timedelta(days=1)
+    remind = act is None and (nxt == tomorrow or tomorrow.isoformat() == K4_EXCEPTION_ENTRY)
+    if act is None and tomorrow.isoformat() == K4_EXCEPTION_ENTRY: nxt, nxt_lbl = tomorrow, "매수(예외 시작)"
+    out = dict(winter=bool(winter or act == "buy"), todo=todo, act=act, next=nxt.isoformat(), next_lbl=nxt_lbl,
+               dday=(nxt - today).days, remind=remind, close=None, date=None, entry=None, entry_date=None)
+    if k4:
+        ds, cs = k4
+        out["close"], out["date"] = cs[-1], ds[-1]
+        start = _last_krx_day(sell_next.year - 1, 10).isoformat()
+        ent = K4_EXCEPTION_ENTRY if start < K4_EXCEPTION_ENTRY <= sell_next.isoformat() else start
+        if out["winter"] and ent in ds:
+            out["entry"], out["entry_date"] = cs[ds.index(ent)], ent
+    return out
+
+
+def build(spx, tq, nd, btc=None, k4=None):
     n = ndx_state(*nd); t = trend_state(*spx, n); r = rsi_layers(*tq)
     en = regime_energy(*nd)
     eq = shadow_s1(tq[0], tq[1], {d: (None, o, None) for d, o in zip(nd[0], n["ovx_hist"])})
@@ -336,7 +382,9 @@ def build(spx, tq, nd, btc=None):
     if btc:
         try: bt = btc_donchian(*btc)
         except Exception as ex: print("BTC 계산 실패:", ex)
-    return dict(version="v3.2 (2026-11-29 +BTC 돈치안)", btc=bt, updated_kst=dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M"),
+    try: k4s = k4_state(k4)
+    except Exception as ex: print("4번 계산 실패:", ex); k4s = None
+    return dict(version="v3.3 (2026-12-01 +4번 코스피 할로윈)", btc=bt, k4=k4s, mix=TARGET_MIX, updated_kst=dt.datetime.now(KST).strftime("%Y-%m-%d %H:%M"),
                 trend=t, rsi=r, ndx=n, alloc=alloc_text(t["w133"]), alloc_prev=alloc_text(t["w133_prev"]),
                 energy=en, kill=ks, regime=rg,
                 rules=dict(layer_pct=LAYER_PCT, dd_th=DD_TH, dd_mult=DD_MULT, ovx_mult=n["ovx_mult"],
@@ -369,7 +417,7 @@ svg{display:block;width:100%;height:auto;margin-top:10px}svg text{font:10px syst
 label{font-size:12px;color:var(--mut);display:block;margin:8px 0 4px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 footer{color:var(--mut);font-size:12px;margin-top:14px}
 </style></head><body><main>
-<div class="sub">갱신 __UPDATED__ (한국시간) · 미국 종가 기준 · __VER__</div>
+<div class="sub">갱신 __UPDATED__ (한국시간) · 미국 종가 기준 · __VER__<br>목표 비중 __MIX__</div>
 __BODY__
 <div class="card"><h2>1번 주문 수량 계산 (이 기기에만 저장)</h2>
 <div class="grid"><div><label>1번 자금 지금 (달러) = 총자산 × 30%</label><input id="cap" inputmode="decimal" placeholder="예: 4500"></div>
@@ -543,6 +591,23 @@ BTC_FORM = """<div class="card"><h2>BTC 주문 금액 계산 (업비트 잔고 �
 <div class="sub" style="margin-top:6px">업비트 일반 주문(시장가)으로 하세요. 예약 주문은 수수료 0.139%입니다. 주문 후 잔고를 다시 넣으세요.</div></div>"""
 
 
+def k4_card(k):
+    e = html.escape
+    if not k: return ""
+    hot = k["act"] is not None or k["remind"]
+    state = '<span class="on">겨울 · 보유</span>' if k["winter"] else '<span class="sub" style="font-size:inherit">여름 · 449170 대기</span>'
+    rows = [f'<div class="row"><span>다음 {e(k["next_lbl"])}일</span><span class="num">{e(k["next"])} (D-{k["dday"]})</span></div>']
+    if k["close"] is not None:
+        rows.append(f'<div class="row"><span>069500 종가 ({e(k["date"])})</span><span class="num">{k["close"]:,.0f}</span></div>')
+    if k["entry"]:
+        rows.append(f'<div class="row"><span>이번 겨울 진입 ({e(k["entry_date"])})</span><span class="num">{k["entry"]:,.0f} → {(k["close"]/k["entry"]-1)*100:+.1f}%</span></div>')
+    rem = '<div class="sub warn" style="margin-top:4px">내일이 정규 매매일입니다 (장 마감 직전·종가 단일가).</div>' if k["remind"] else ""
+    return (f'<div class="card{" alert" if hot else ""}"><h2>4번 · 코스피 할로윈 (11~4월 보유, ISA 069500)</h2>'
+            f'<div class="big{" warn" if k["act"] else ""}" style="font-size:20px">{state}</div>'
+            f'<div style="margin-top:4px">{e(k["todo"])}</div>{rem}<div style="margin-top:6px">' + "".join(rows) + '</div>'
+            '<div class="sub" style="margin-top:6px">보호 규칙 없음 · 그 사이 가격을 보고 판단 바꾸기 금지 · 월말 휴장일은 직접 확인</div></div>')
+
+
 def render(st):
     t, r, nd = st["trend"], st["rsi"], st["ndx"]; e = html.escape
     cls = "on" if t["on"] else "off"
@@ -586,13 +651,15 @@ def render(st):
                 + (f' · <b class="warn">{e(bt[1])}</b>' if bt[1] else ' · <span class="on">정상</span>') + '</div>')(regime_text(st))
              + tqqq_chart(r) + '<div style="margin-top:6px">' + "".join(rows) + '</div></div>')
     b.append(btc_card(st.get("btc")))
+    b.append(k4_card(st.get("k4")))
     layers_js = json.dumps([dict(action=x["action"], price=x["price"]) for x in r["layers"]])
     bt = st.get("btc")
     btc_js = json.dumps(dict(close=bt["close"], tgt=bt["tgt"], day=bt["day"], rebal=BTC_REBAL) if bt else None)
     return (PAGE.replace("__UPDATED__", e(st["updated_kst"])).replace("__VER__", e(st["version"]))
             .replace("__BODY__", "\n".join(b)).replace("__LAYERS__", layers_js)
             .replace("__RULES__", json.dumps(st["rules"]))
-            .replace("__BTCFORM__", BTC_FORM if bt else "").replace("__BTC__", btc_js))
+            .replace("__BTCFORM__", BTC_FORM if bt else "").replace("__BTC__", btc_js)
+            .replace("__MIX__", e(st.get("mix", ""))))
 
 
 # ---------- 잠금화면·AOD용 이미지 (검정 배경, 큰 글씨, 1년 차트) ----------
@@ -601,7 +668,7 @@ LOCK = """<!doctype html><html lang="ko"><head><meta charset="utf-8"><style>
 *{box-sizing:border-box}html,body{margin:0;width:480px;height:1040px;background:#000;color:var(--fg);
 font:15px/1.3 "Noto Sans CJK KR","Noto Sans KR",system-ui,sans-serif;overflow:hidden}
 .wrap{position:absolute;left:18px;right:18px;top:__TOP__px}
-.card{background:var(--card);border-radius:26px;padding:16px 18px 14px;margin-bottom:12px}
+.card{background:var(--card);border-radius:26px;padding:16px 18px 14px;margin-bottom:10px}
 .hd{font-size:14px;font-weight:700;color:var(--mut);letter-spacing:.02em}
 .on{color:var(--on)}.off{color:var(--off)}.mut{color:var(--mut)}.warn{color:var(--warn)}.hold{color:var(--hold)}.cash{color:var(--cash)}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;align-items:end;margin-top:4px}
@@ -621,7 +688,7 @@ svg{display:block;width:100%;height:auto}svg text{font:700 11px "Noto Sans CJK K
 C_ON, C_OFF, C_SMA, C_HOLD, C_CASH, C_TRACK, C_MUT = "#3fb950", "#ff6b57", "#e94fd1", "#b05ce0", "#e3a33b", "#2b2e33", "#8d96a3"
 
 
-def aod_chart(t, W=444, H=165):
+def aod_chart(t, W=444, H=138):
     """1년 차트: 진입선(초록)·200일선(분홍)·청산선(빨강) 띠 + 종가(흰색) + 아래 보유 막대."""
     ch = t["chart"]; cl = ch["close"]; sm = ch["sma"]; n = len(cl)
     en = [v * (1 + ENTRY_PCT / 100) for v in sm]; ex = [v * (1 - EXIT_PCT / 100) for v in sm]
@@ -702,7 +769,7 @@ def render_lock(st, top=250):
         f'<div class="kv" style="text-align:right">{gl}<b>{gap:+.1f}%</b></div></div>'
         f'<div class="kv" style="margin-top:8px;display:flex;justify-content:space-between"><span>나스닥 vs 200일</span><span style="color:var(--fg);font-size:15px">{nd["gap"]:+.1f}%</span></div>'
         + aod_bg_bar(nd["gap"]) + '</div></div>'
-        + f'<div style="margin-top:10px">{aod_chart(t)}</div>' + aod_gauge(t) + '</div>')
+        + f'<div style="margin-top:10px">{aod_chart(t, H=96 if t["changed"] else 138)}</div>' + aod_gauge(t) + '</div>')
     nheld = sum(1 for x in r["layers"] if x["held"]); rows = []
     for x in r["layers"]:
         if x["action"] == "buy": act = f'<span class="on">매수 ≤ {x["price"]:,.2f}</span>'
@@ -719,6 +786,14 @@ def render_lock(st, top=250):
     mult = f'<span class="warn">과열 ×{OVX_MULT:g}</span>' if nd["ovx"] else "과열 아님"
     b.append(f'<div class="card"><div class="hd" style="display:flex;justify-content:space-between"><span>1번 · TQQQ {nheld}/5층</span>'
              f'<span>종가 {r["close"]:,.2f} · {mult}</span></div><div style="margin-top:4px">' + "".join(rows) + '</div></div>')
+    k = st.get("k4"); k4row = ""
+    if k:
+        if k["act"]: kt = f'<span class="warn">{"오늘 종가 매수" if k["act"]=="buy" else "오늘 종가 매도"}</span>'
+        elif k["remind"]: kt = f'<span class="warn">내일 {e(k["next_lbl"].split("(")[0])}</span>'
+        else: kt = f'<span class="{"hold" if k["winter"] else "cash"}">{"보유" if k["winter"] else "대기"}</span> <span class="mut" style="font-size:14px">{e(k["next_lbl"])} {e(k["next"][5:])}</span>'
+        pr = f' {(k["close"]/k["entry"]-1)*100:+.1f}%' if k.get("entry") else ""
+        k4row = (f'<div class="row" style="border-top:1px solid #24272c;margin-top:6px;padding-top:7px"><span class="nm">4번 할로윈 · {"겨울" if k["winter"] else "여름"}{e(pr)}</span>'
+                 f'<span class="act" style="font-size:18px">{kt}</span></div>')
     bt = st.get("btc")
     if bt:
         cells = []
@@ -729,7 +804,9 @@ def render_lock(st, top=250):
         b.append(f'<div class="card" style="padding:12px 18px 10px"><div class="row"><span class="nm">BTC 돈치안 · 목표 <b style="font-size:22px">{bt["tgt"]*100:.0f}%</b></span>'
                  f'<span class="act {"warn" if bt["day"] else "mut"}" style="font-size:18px">{e(todo)}</span></div>'
                  f'<div class="row" style="font-size:13px">' + "".join(cells) + '</div>'
-                 f'<div class="kv" style="margin-top:2px">{e(bt["close_kst"][5:])} 09시 마감 {eok(bt["close"])}</div></div>')
+                 f'<div class="kv" style="margin-top:2px">{e(bt["close_kst"][5:])} 09시 마감 {eok(bt["close"])}</div>' + k4row + '</div>')
+    elif k4row:
+        b.append(f'<div class="card" style="padding:10px 18px 8px">{k4row}</div>')
     b.append(f'<div class="foot">미국 {e(t["date"])} 종가 · 갱신 {e(st["updated_kst"][5:])}</div>')
     return LOCK.replace("__TOP__", str(top)).replace("__BODY__", "\n".join(b))
 
@@ -748,7 +825,7 @@ def save_png(html_path, png_path):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--csv-spx"); ap.add_argument("--csv-tqqq"); ap.add_argument("--csv-ndx"); ap.add_argument("--csv-btc"); ap.add_argument("--out", default="docs")
+    ap.add_argument("--csv-spx"); ap.add_argument("--csv-tqqq"); ap.add_argument("--csv-ndx"); ap.add_argument("--csv-btc"); ap.add_argument("--csv-k4"); ap.add_argument("--out", default="docs")
     ap.add_argument("--lock-top", type=int, default=250, help="잠금화면 이미지에서 내용이 시작되는 높이(0~1040)")
     a = ap.parse_args()
     spx = read_csv(a.csv_spx) if a.csv_spx else fetch_yahoo(SYM_SPX, "5y")
@@ -760,7 +837,11 @@ def main():
         btc = read_csv_btc(a.csv_btc) if a.csv_btc else fetch_upbit_btc()
     except Exception as ex:
         print("업비트 BTC 시세 실패 (1번·2번은 계속):", ex); btc = None
-    st = build(spx, tq, nd, btc)
+    try:
+        k4 = read_csv(a.csv_k4) if a.csv_k4 else fetch_yahoo(K4_SYM, "1y")
+    except Exception as ex:
+        print("069500 시세 실패 (달력 판정은 계속):", ex); k4 = None
+    st = build(spx, tq, nd, btc, k4)
     os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, "index.html"), "w", encoding="utf-8") as f: f.write(render(st))
     with open(os.path.join(a.out, "status.json"), "w", encoding="utf-8") as f: json.dump(st, f, ensure_ascii=False, indent=1)
@@ -773,6 +854,9 @@ def main():
     bt = st.get("btc"); today_kst = dt.datetime.now(KST).date().isoformat()
     if bt and bt["day"] and bt["close_kst"] == today_kst:
         msgs.append(f'BTC 조정: 목표 {bt["tgt"]*100:.0f}% (전날 {bt["prev_tgt"]*100:.0f}%) - 페이지에서 금액 확인')
+    k = st.get("k4")
+    if k and k["act"]: msgs.append("4번 할로윈: " + k["todo"])
+    elif k and k["remind"]: msgs.append(f'4번 할로윈: 내일({k["next"]}) 종가 069500 {k["next_lbl"]}')
     with open(os.path.join(a.out, "notify.txt"), "w", encoding="utf-8") as f:
         f.write((" / ".join(msgs) if msgs else "없음") + "\n")
     t, nd_ = st["trend"], st["ndx"]
@@ -785,6 +869,9 @@ def main():
     print(f"1번 매수 중지 판정 (킬스위치 또는 R5): {'중지 ' + '·'.join(rg['why']) if rg['stop'] else '정상 (새 층 매수 가능)'}")
     bt = st.get("btc")
     if bt: print(f"BTC {bt['close_kst']} 09:00 마감 {bt['close']:,.0f} | 목표 {bt['tgt']*100:.0f}% | {btc_todo_text(bt)} | 칸 " + " ".join(f"{x['n']}{'●' if x['pos'] else '○'}" for x in bt['slots']))
+    k = st.get("k4")
+    if k: print(f"4번 할로윈 {'겨울(보유)' if k['winter'] else '여름(대기)'} | {k['todo']} | 다음 {k['next_lbl']} {k['next']} (D-{k['dday']})"
+                 + (f" | 069500 {k['close']:,.0f}" if k['close'] else "") + (f" | 진입 {k['entry_date']} {k['entry']:,.0f}" if k['entry'] else ""))
     for x in st["rsi"]["layers"]:
         print(f"1번 {x['length']:>2}일 RSI {x['rsi']:5.1f}/{x['target']} {'보유' if x['held'] else '비움'} {x['action']:4s} 기준가 {x['price']:.2f} ({x['dist_pct']:+.1f}%)")
 
