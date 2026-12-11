@@ -949,7 +949,7 @@ def render_desk(st):
     rows = []
     for x in r["layers"]:
         if x["action"] == "buy": act = f'<span class="{"warn" if stop else "on"}">{"중지 " if stop else "매수 ≤ "}{x["price"]:,.2f}</span>' + (f'<span class="qn">{x["qty"]}주</span>' if x.get("qty") is not None and not stop else "")
-        elif x["action"] == "sell": act = f'<span class="off">매도 ≥ {x["price"]:,.2f}</span>' + (f'<span class="qn">약 {x["qty"]}주</span>' if x.get("qty") is not None else "")
+        elif x["action"] == "sell": act = f'<span class="off">매도 ≥ {x["price"]:,.2f}</span>' + (f'<span class="qn">{"약 " if x.get("qty_src") == "추정" else ""}{x["qty"]}주</span>' if x.get("qty") is not None else "")
         else: act = '<span class="mut">대기</span>'
         dist = f'{x.get("dist_pct",0):+.1f}%' if x.get("dist_pct") is not None else "-"
         rows.append(f'<tr><td>{x["length"]}일 {"<span class=hold>●</span>" if x["held"] else "<span class=mut>○</span>"}</td>'
@@ -1017,10 +1017,11 @@ def load_cap(path="config.json"):
     cap = float(os.environ.get("CAP1_USD") or cfg.get("cap1_usd") or 0)
     peak = float(os.environ.get("PEAK1_USD") or cfg.get("peak1_usd") or 0)
     hist = {str(k): float(v) for k, v in (cfg.get("cap_history") or {}).items()}
-    return cap, max(peak, cap), hist
+    held = cfg.get("held_qty") or {}
+    return cap, max(peak, cap), hist, held
 
 
-def add_qty(st, cap, peak, hist=None):
+def add_qty(st, cap, peak, hist=None, held=None):
     """층마다 수량: 매수 = 오늘 층 금액 ÷ LOC 가격, 매도 = 지금 자금 기준으로 그 층을 샀을 때 수량(추정)."""
     R = st["rules"]
     if cap <= 0:
@@ -1036,13 +1037,24 @@ def add_qty(st, cap, peak, hist=None):
                 if d0 <= (x.get("since") or ""): c0 = hist[d0]
             a0 = round(c0 * R["layer_pct"] / 100 * (R["dd_mult"] if dd >= R["dd_th"] else 1) * R["ovx_mult"])
             x["qty"] = int(a0 // x["entry_ref"])
-        else: x["qty"] = None
+        # 실제 보유 수량을 config.json held_qty에 적었고, 그 층의 진입일이 같으면 그 숫자를 씀
+        h = (held or {}).get(str(x["length"]))
+        def _near(d1, d2):   # 진입일이 3일 안쪽으로 맞으면 같은 매수로 봄 (한국/미국 날짜 혼동 대비)
+            try: return abs((dt.date.fromisoformat(str(d1)) - dt.date.fromisoformat(str(d2))).days) <= 3
+            except Exception: return False
+        if x["held"] and isinstance(h, dict) and _near(h.get("since", ""), x.get("since") or ""):
+            x["qty"] = int(h.get("qty", 0)); x["qty_src"] = "실제"
+        elif x["held"] and x.get("qty") is not None:
+            x["qty_src"] = "추정"
+        elif x["action"] != "buy": x["qty"] = None
     st["qty"] = dict(cap=cap, peak=peak, dd=dd, amt=amt)
 
 
 def qtxt(x):
     q = x.get("qty")
-    return "" if q is None else (f" · {q}주" if x["action"] == "buy" else (f" · 약 {q}주" if x["held"] else ""))
+    if q is None: return ""
+    if x["action"] == "buy": return f" · {q}주"
+    return (f" · {'약 ' if x.get('qty_src') == '추정' else ''}{q}주") if x["held"] else ""
 
 
 def save_png(html_path, png_path, w=480, h=1040, scale=3):
